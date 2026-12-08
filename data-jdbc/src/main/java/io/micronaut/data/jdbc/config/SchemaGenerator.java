@@ -30,9 +30,11 @@ import io.micronaut.core.util.StringUtils;
 import io.micronaut.data.annotation.JsonSubView;
 import io.micronaut.data.annotation.JsonView;
 import io.micronaut.data.annotation.MappedEntity;
+import io.micronaut.data.annotation.search.Searchable;
 import io.micronaut.data.exceptions.DataAccessException;
 import io.micronaut.data.model.query.builder.sql.validation.SchemaValidationException;
 import io.micronaut.data.jdbc.operations.JdbcSchemaHandler;
+import io.micronaut.data.jdbc.notification.postgres.PostgresNotificationSchemaGenerator;
 import io.micronaut.data.model.PersistentEntity;
 import io.micronaut.data.model.query.builder.sql.Dialect;
 import io.micronaut.data.model.query.builder.sql.IdentifierNamingStrategy;
@@ -51,20 +53,26 @@ import io.micronaut.inject.qualifiers.Qualifiers;
 import io.micronaut.data.connection.jdbc.advice.DelegatingDataSource;
 
 import jakarta.annotation.PostConstruct;
+import org.jspecify.annotations.Nullable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import javax.sql.DataSource;
 import java.lang.reflect.Modifier;
+import java.sql.CallableStatement;
 import java.sql.Connection;
 import java.sql.DatabaseMetaData;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.sql.Statement;
+import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.Comparator;
 
@@ -78,6 +86,8 @@ public class SchemaGenerator {
     private static final String MATCH_ALL = "%";
 
     private static final Logger LOG = LoggerFactory.getLogger(SchemaGenerator.class);
+    private static final String RESTORE_ORACLE_SCHEMA =
+        "BEGIN EXECUTE IMMEDIATE 'ALTER SESSION SET CURRENT_SCHEMA = ' || DBMS_ASSERT.ENQUOTE_NAME(?, FALSE); END;";
 
     private final List<DataJdbcConfiguration> configurations;
     private final JdbcSchemaHandler schemaHandler;
@@ -152,29 +162,40 @@ public class SchemaGenerator {
                 DataSource dataSource = DelegatingDataSource.unwrapDataSource(beanLocator.getBean(DataSource.class, Qualifiers.byName(name)));
                 try {
                     try (Connection connection = dataSource.getConnection()) {
-                        if (configuration.getSchemaGenerateNames() != null && !configuration.getSchemaGenerateNames().isEmpty()) {
-                            for (String schemaName : configuration.getSchemaGenerateNames()) {
-                                if (schemaGenerate != SchemaGenerate.VALIDATE) {
-                                    schemaHandler.createSchema(connection, dialect, schemaName);
+                        String dialectVersion = configuration.getDialectOptions().resolveVersion(() -> detectVersion(connection, name));
+                        // An Oracle session keeps its current schema when the connection returns to the pool
+                        String originalOracleSchema = dialect == Dialect.ORACLE ? connection.getSchema() : null;
+                        try {
+                            if (configuration.getSchemaGenerateNames() != null && !configuration.getSchemaGenerateNames().isEmpty()) {
+                                for (String schemaName : configuration.getSchemaGenerateNames()) {
+                                    if (schemaGenerate != SchemaGenerate.VALIDATE) {
+                                        schemaHandler.createSchema(connection, dialect, schemaName);
+                                    }
+                                    schemaHandler.useSchema(connection, dialect, schemaName);
+                                    if (schemaGenerate == SchemaGenerate.VALIDATE) {
+                                        validate(connection, configuration, dialectVersion, entities, dialectSqlTableMappingValidatorMap, definitionProviders);
+                                    } else {
+                                        generate(connection, configuration, dialectVersion, propertyPlaceholderResolver, entities);
+                                        generateNotifications(beanLocator, connection, configuration, entities);
+                                    }
                                 }
-                                schemaHandler.useSchema(connection, dialect, schemaName);
-                                if (schemaGenerate == SchemaGenerate.VALIDATE) {
-                                    validate(connection, configuration, entities, dialectSqlTableMappingValidatorMap, definitionProviders);
-                                } else {
-                                    generate(connection, configuration, propertyPlaceholderResolver, entities);
-                                }
-                            }
-                        } else {
-                            if (configuration.getSchemaGenerateName() != null) {
-                                if (schemaGenerate != SchemaGenerate.VALIDATE) {
-                                    schemaHandler.createSchema(connection, dialect, configuration.getSchemaGenerateName());
-                                }
-                                schemaHandler.useSchema(connection, dialect, configuration.getSchemaGenerateName());
-                            }
-                            if (schemaGenerate == SchemaGenerate.VALIDATE) {
-                                validate(connection, configuration, entities, dialectSqlTableMappingValidatorMap, definitionProviders);
                             } else {
-                                generate(connection, configuration, propertyPlaceholderResolver, entities);
+                                if (configuration.getSchemaGenerateName() != null) {
+                                    if (schemaGenerate != SchemaGenerate.VALIDATE) {
+                                        schemaHandler.createSchema(connection, dialect, configuration.getSchemaGenerateName());
+                                    }
+                                    schemaHandler.useSchema(connection, dialect, configuration.getSchemaGenerateName());
+                                }
+                                if (schemaGenerate == SchemaGenerate.VALIDATE) {
+                                    validate(connection, configuration, dialectVersion, entities, dialectSqlTableMappingValidatorMap, definitionProviders);
+                                } else {
+                                    generate(connection, configuration, dialectVersion, propertyPlaceholderResolver, entities);
+                                    generateNotifications(beanLocator, connection, configuration, entities);
+                                }
+                            }
+                        } finally {
+                            if (originalOracleSchema != null) {
+                                restoreOracleSchema(connection, originalOracleSchema);
                             }
                         }
                     } catch (SQLException e) {
@@ -187,13 +208,49 @@ public class SchemaGenerator {
         }
     }
 
+    private static @Nullable String detectVersion(Connection connection, String dataSourceName) {
+        try {
+            DatabaseMetaData metadata = connection.getMetaData();
+            String version = metadata.getDatabaseMajorVersion() + "." + metadata.getDatabaseMinorVersion();
+            if (LOG.isInfoEnabled()) {
+                LOG.info("Schema generation for datasource [{}] targets the detected database version {}", dataSourceName, version);
+            }
+            return version;
+        } catch (SQLException e) {
+            LOG.warn("Unable to detect the database version of datasource [{}]: schema generation uses no target version", dataSourceName, e);
+            return null;
+        }
+    }
+
+    private static void restoreOracleSchema(Connection connection, String schema) throws SQLException {
+        // The exact name reported by the driver, bound and quoted by the database so that its case is kept
+        try (CallableStatement statement = connection.prepareCall(RESTORE_ORACLE_SCHEMA)) {
+            statement.setString(1, schema);
+            statement.execute();
+        }
+    }
+
+    /**
+     * Installs opt-in PostgreSQL notification objects after table creation and before listener registration.
+     */
+    private static void generateNotifications(BeanLocator beanLocator, Connection connection,
+                                              DataJdbcConfiguration configuration, PersistentEntity[] entities) throws SQLException {
+        if (configuration.getDialect() == Dialect.POSTGRES) {
+            Optional<PostgresNotificationSchemaGenerator> generator = beanLocator.findBean(PostgresNotificationSchemaGenerator.class);
+            if (generator.isPresent()) {
+                generator.get().generate(connection, configuration, entities);
+            }
+        }
+    }
+
     @SuppressWarnings("java:S3776")
     private void generate(Connection connection,
                           DataJdbcConfiguration configuration,
+                          @Nullable String dialectVersion,
                           PropertyPlaceholderResolver propertyPlaceholderResolver,
                           PersistentEntity[] entities) throws SQLException {
         Dialect dialect = configuration.getDialect();
-        SqlQueryBuilder builder = new SqlQueryBuilder(dialect, configuration.getDialectOptions().getVersion());
+        SqlQueryBuilder builder = new SqlQueryBuilder(dialect, dialectVersion);
         // Oracle JDBC doesn't execute several statements in one string
         if (dialect.allowBatch() && dialect != Dialect.ORACLE && configuration.isBatchGenerate()) {
             switch (configuration.getSchemaGenerate()) {
@@ -218,6 +275,17 @@ public class SchemaGenerator {
                     }
                     try (PreparedStatement ps = connection.prepareStatement(sql)) {
                         ps.executeUpdate();
+                    } catch (SQLException e) {
+                        // for example a search extension the datasource user cannot create: create the tables one by one,
+                        // tolerating only the optional search DDL, and fail as before when a table still cannot be created
+                        if (DataSettings.QUERY_LOG.isDebugEnabled()) {
+                            DataSettings.QUERY_LOG.debug("Batch create unsuccessful, creating tables one by one: {}", e.getMessage());
+                        }
+                        List<SQLException> failures = executeCreateOneByOne(connection, builder, dialect, propertyPlaceholderResolver, entities);
+                        if (!failures.isEmpty()) {
+                            failures.forEach(e::addSuppressed);
+                            throw e;
+                        }
                     }
                     break;
                 default:
@@ -226,7 +294,7 @@ public class SchemaGenerator {
         } else {
             switch (configuration.getSchemaGenerate()) {
                 case CREATE_DROP:
-                    for (PersistentEntity entity : entities) {
+                    for (PersistentEntity entity : SqlSchemaUtils.orderForDrop(entities)) {
                         try {
                             String[] statements = builder.buildDropTableStatements(entity);
                             for (String sql : statements) {
@@ -245,22 +313,7 @@ public class SchemaGenerator {
                         }
                     }
                 case CREATE:
-                    String[] sql = builder.buildCreateTableStatements(definitionProviders, entities, dialect);
-                    for (String stmt : sql) {
-                        stmt = resolveSql(propertyPlaceholderResolver, stmt);
-                        if (DataSettings.QUERY_LOG.isDebugEnabled()) {
-                            DataSettings.QUERY_LOG.debug("Executing CREATE statement: \n{}", stmt);
-                        }
-                        try {
-                            try (PreparedStatement ps = connection.prepareStatement(stmt)) {
-                                ps.executeUpdate();
-                            }
-                        } catch (SQLException e) {
-                            if (DataSettings.QUERY_LOG.isWarnEnabled()) {
-                                DataSettings.QUERY_LOG.warn("CREATE Statement Unsuccessful: " + e.getMessage());
-                            }
-                        }
-                    }
+                    executeCreateOneByOne(connection, builder, dialect, propertyPlaceholderResolver, entities);
                     break;
                 default:
                     // do nothing
@@ -268,14 +321,72 @@ public class SchemaGenerator {
         }
     }
 
+    /**
+     * Executes the create statements one by one, logging the ones that fail.
+     *
+     * @return The failures of the statements that are not search DDL, which the search features can do without
+     */
+    private List<SQLException> executeCreateOneByOne(Connection connection,
+                                                     SqlQueryBuilder builder,
+                                                     Dialect dialect,
+                                                     PropertyPlaceholderResolver propertyPlaceholderResolver,
+                                                     PersistentEntity[] entities) {
+        Set<String> searchStatements = searchStatements(builder, propertyPlaceholderResolver, entities);
+        List<SQLException> failures = new ArrayList<>();
+        String[] sql = builder.buildCreateTableStatements(definitionProviders, entities, dialect);
+        for (String stmt : sql) {
+            stmt = resolveSql(propertyPlaceholderResolver, stmt);
+            if (DataSettings.QUERY_LOG.isDebugEnabled()) {
+                DataSettings.QUERY_LOG.debug("Executing CREATE statement: \n{}", stmt);
+            }
+            try {
+                // DDL has no parameters, a plain statement avoids the driver parsing it for bind markers,
+                // which the Oracle driver gets wrong for some duality view definitions
+                try (Statement s = connection.createStatement()) {
+                    s.execute(stmt);
+                }
+            } catch (SQLException e) {
+                if (!searchStatements.contains(stmt)) {
+                    failures.add(e);
+                }
+                logCreateFailure(stmt, e);
+            }
+        }
+        return failures;
+    }
+
+    /** The search DDL of the searchable entities, which schema generation may fail to run with a warning only. */
+    private Set<String> searchStatements(SqlQueryBuilder builder, PropertyPlaceholderResolver propertyPlaceholderResolver, PersistentEntity[] entities) {
+        Set<String> statements = new HashSet<>();
+        for (PersistentEntity entity : entities) {
+            if (entity.getAnnotationMetadata().hasAnnotation(Searchable.class)) {
+                for (String statement : builder.buildCreateSearchIndexStatements(entity, definitionProviders)) {
+                    statements.add(resolveSql(propertyPlaceholderResolver, statement));
+                }
+            }
+        }
+        return statements;
+    }
+
+    private static void logCreateFailure(String statement, SQLException e) {
+        if (DataSettings.QUERY_LOG.isWarnEnabled()) {
+            DataSettings.QUERY_LOG.warn("CREATE Statement Unsuccessful: " + e.getMessage());
+            if (statement.contains("CTX_DDL.CREATE_POLICY")) {
+                // otherwise nothing says so until the first highlight fails with DRG-10502
+                DataSettings.QUERY_LOG.warn("The Oracle Text policy the search highlights use was not created: the datasource user needs the CTXAPP role or EXECUTE on CTXSYS.CTX_DDL");
+            }
+        }
+    }
+
     @SuppressWarnings("java:S3776")
     private static void validate(Connection connection,
                                  DataJdbcConfiguration configuration,
+                                 @Nullable String dialectVersion,
                                  PersistentEntity[] entities,
                                  Map<Dialect, SqlTableMappingValidator> dialectSqlTableMappingValidatorMap,
                                  List<DefinitionProvider> definitionProviders) throws SQLException {
         Dialect dialect = configuration.getDialect();
-        SqlDialectOptions dialectOptions = SqlDialectOptions.of(dialect, configuration.getDialectOptions().getVersion());
+        SqlDialectOptions dialectOptions = SqlDialectOptions.of(dialect, dialectVersion);
         SqlTableMappingValidator sqlTableMappingValidator = dialectSqlTableMappingValidatorMap.get(dialect);
         if (sqlTableMappingValidator == null) {
             throw new IllegalStateException("There is no supported SqlTableMappingValidator for dialect " + dialect);
