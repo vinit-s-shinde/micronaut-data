@@ -1,4 +1,5 @@
 === Micronaut Data 5.3
+- <<dbcJsonQueryResults, Nested SQL/JSON query results>> for PostgreSQL and Oracle repositories annotated with `@QueryResult(type = QueryResult.Type.JSON)`
 - A `null` entity argument to a repository method is <<breaks, rejected with `IllegalArgumentException`>>, like a `null` ID
 - The unused `DataAccessResourceFailureException` and `TransactionManagerConfiguration` are deprecated for removal
 
